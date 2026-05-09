@@ -24,7 +24,6 @@
 
 #include <Carbon/Carbon.h>
 #include <CoreServices/CoreServices.h>
-#include <IOKit/hidsystem/IOHIDLib.h>
 
 namespace inputleap {
 
@@ -466,44 +465,35 @@ OSXKeyState::getKeyMap(inputleap::KeyMap& keyMap)
     }
 }
 
-static io_connect_t getEventDriver(void)
-{
-    static mach_port_t sEventDrvrRef = 0;
-    mach_port_t masterPort, service, iter;
-    kern_return_t kr;
-
-    if (!sEventDrvrRef) {
-        // Get master device port
-        kr = IOMasterPort(bootstrap_port, &masterPort);
-        assert(KERN_SUCCESS == kr);
-
-        kr = IOServiceGetMatchingServices(masterPort,
-                IOServiceMatching(kIOHIDSystemClass), &iter);
-        assert(KERN_SUCCESS == kr);
-
-        service = IOIteratorNext(iter);
-        assert(service);
-
-        kr = IOServiceOpen(service, mach_task_self(),
-                kIOHIDParamConnectType, &sEventDrvrRef);
-        assert(KERN_SUCCESS == kr);
-
-        IOObjectRelease(service);
-        IOObjectRelease(iter);
-    }
-
-    return sEventDrvrRef;
-}
 
 void OSXKeyState::postHIDVirtualKey(const std::uint8_t virtualKeyCode, const bool postDown)
 {
-    static std::uint32_t modifiers = 0;
+    switch (virtualKeyCode)
+    {
+    case kVK_Shift:
+    case kVK_RightShift:
+        m_shiftPressed = postDown;
+        break;
+    case kVK_Command:
+    case kVK_RightCommand:
+        m_superPressed = postDown;
+        break;
+    case kVK_Option:
+    case kVK_RightOption:
+        m_altPressed = postDown;
+        break;
+    case kVK_Control:
+    case kVK_RightControl:
+        m_controlPressed = postDown;
+        break;
+    case kVK_CapsLock:
+        m_capsPressed = postDown;
+        break;
+    default:
+        break;
+    }
 
-    NXEventData event;
-    IOGPoint loc = { 0, 0 };
-    std::uint32_t modifiersDelta = 0;
-
-    bzero(&event, sizeof(NXEventData));
+    CGEventRef event;
 
     switch (virtualKeyCode)
     {
@@ -516,72 +506,28 @@ void OSXKeyState::postHIDVirtualKey(const std::uint8_t virtualKeyCode, const boo
     case kVK_Control:
     case kVK_RightControl:
     case kVK_CapsLock:
-        switch (virtualKeyCode)
-        {
-        case kVK_Shift:
-                modifiersDelta = NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK;
-                m_shiftPressed = postDown;
-                break;
-        case kVK_RightShift:
-                modifiersDelta = NX_SHIFTMASK | NX_DEVICERSHIFTKEYMASK;
-                m_shiftPressed = postDown;
-                break;
-        case kVK_Command:
-                modifiersDelta = NX_COMMANDMASK | NX_DEVICELCMDKEYMASK;
-                m_superPressed = postDown;
-                break;
-        case kVK_RightCommand:
-                modifiersDelta = NX_COMMANDMASK | NX_DEVICERCMDKEYMASK;
-                m_superPressed = postDown;
-                break;
-        case kVK_Option:
-                modifiersDelta = NX_ALTERNATEMASK | NX_DEVICELALTKEYMASK;
-                m_altPressed = postDown;
-                break;
-        case kVK_RightOption:
-                modifiersDelta = NX_ALTERNATEMASK | NX_DEVICERALTKEYMASK;
-                m_altPressed = postDown;
-                break;
-        case kVK_Control:
-                modifiersDelta = NX_CONTROLMASK | NX_DEVICELCTLKEYMASK;
-                m_controlPressed = postDown;
-                break;
-        case kVK_RightControl:
-                modifiersDelta = NX_CONTROLMASK | NX_DEVICERCTLKEYMASK;
-                m_controlPressed = postDown;
-                break;
-        case kVK_CapsLock:
-                modifiersDelta = NX_ALPHASHIFTMASK;
-                m_capsPressed = postDown;
-                break;
+        event = CGEventCreate(nullptr);
+        if (event == nullptr) {
+            LOG_ERR("failed to create flags-changed event for virtual key 0x%02x", virtualKeyCode);
+            return;
         }
-
-        // update the modifier bit
-        if (postDown) {
-            modifiers |= modifiersDelta;
-        }
-        else {
-            modifiers &= ~modifiersDelta;
-        }
-
-        kern_return_t kr;
-        event.key.keyCode = virtualKeyCode;
-        kr = IOHIDPostEvent(getEventDriver(), NX_FLAGSCHANGED, loc,
-                &event, kNXEventDataVersion, modifiers, true);
-        assert(KERN_SUCCESS == kr);
+        CGEventSetType(event, kCGEventFlagsChanged);
+        CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, virtualKeyCode);
+        CGEventSetFlags(event, getModifierStateAsOSXFlags());
         break;
 
     default:
-        event.key.repeat = false;
-        event.key.keyCode = virtualKeyCode;
-        event.key.origCharSet = event.key.charSet = NX_ASCIISET;
-        event.key.origCharCode = event.key.charCode = 0;
-        kr = IOHIDPostEvent(getEventDriver(),
-                postDown ? NX_KEYDOWN : NX_KEYUP,
-                loc, &event, kNXEventDataVersion, 0, false);
-        assert(KERN_SUCCESS == kr);
+        event = CGEventCreateKeyboardEvent(nullptr, virtualKeyCode, postDown);
+        if (event == nullptr) {
+            LOG_ERR("failed to create keyboard event for virtual key 0x%02x", virtualKeyCode);
+            return;
+        }
+        CGEventSetFlags(event, getModifierStateAsOSXFlags());
         break;
     }
+
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
 }
 
 void
